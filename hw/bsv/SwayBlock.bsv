@@ -130,6 +130,8 @@ module mkSwayBlock#(Integer blockId)(BlockIfc);
 	FIFO#(Token#(InnerDim)) gateDelayQ <- mkSizedFIFO(valueOf(ResidualSlots));
 	FIFO#(Token#(StateDim)) bQ <- mkFIFO1;
 	FIFO#(Token#(StateDim)) cQ <- mkFIFO1;
+	// The SSM layer (delta-input/B/C, delta, scan) holds one token at a time.
+	Reg#(Bool) ssmBusy <- mkReg(False);
 
 	// Three causal samples per channel. Each lane rotates its rows once per token.
 	Vector#(ConvHistory, Vector#(ConvLanes, Vector#(ConvGroups, Reg#(Int#(8))))) historyR <- replicateM(replicateM(replicateM(mkRegU)));
@@ -394,14 +396,16 @@ module mkSwayBlock#(Integer blockId)(BlockIfc);
 	// [STAGE 3]
 	// Independent delta-input, B and C engines retain their split calibration scales.
 	// Delta follows Linear -> ReLU -> Linear; the second projection remains signed.
+	// A token enters the SSM layer only after the previous y_t has left it.
 	//------------------------------------------------------------------------------------
-	rule process5;
+	rule process5 ( !ssmBusy );
 		let value = xQ.first;
 		xQ.deq;
 		deltaInputProjection.put(value);
 		bProjection.put(value);
 		cProjection.put(value);
 		xDelayQ.enq(value);
+		ssmBusy <= True;
 	endrule
 
 	rule process6Delta;
@@ -447,7 +451,7 @@ module mkSwayBlock#(Integer blockId)(BlockIfc);
 	// [STAGE 4]
 	// Rejoin the aligned gate after recurrence and apply GateLanes products per cycle.
 	//------------------------------------------------------------------------------------
-	rule process8 ( !gatingOn );
+	rule process8 ( !gatingOn && ssmBusy );
 		let value <- scan.get;
 		scannedR <= value;
 		gatingIndexR <= value.index;
@@ -455,6 +459,7 @@ module mkSwayBlock#(Integer blockId)(BlockIfc);
 		gateDelayQ.deq;
 		gatingOn <= True;
 		gatingIssueOn <= True;
+		ssmBusy <= False;
 	endrule
 
 	rule process9 ( gatingOn && gatingIssueOn );
